@@ -65,6 +65,27 @@ fn post_frame(cpu: &mut CpuCore, bus: &mut Tech2Bus, link: u32, frame: &[u8], re
     cpu.pc = POST_RECEIVED;
 }
 
+/// Known K-line modules of a 9-5 OG (WIS: DICE on DLC pin 7, ESP on pin 8).
+fn module_name(address: u8) -> String {
+    match address {
+        0x41 => "DICE".into(),
+        0x28 => "brake system (ESP, pin 8)".into(),
+        a => format!("module {a:#04x}"),
+    }
+}
+
+/// Session status for the app's status line (`SESSION:` lines), printed only when it
+/// changes: the Tech 2 screen stays empty while the firmware talks to the car.
+fn announce(message: String) {
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    if let Ok(mut last) = LAST.lock() {
+        if *last != message {
+            println!("SESSION: {message}");
+            *last = message;
+        }
+    }
+}
+
 fn kw2000_init_context(cpu: &CpuCore, bus: &mut Tech2Bus) -> bool {
     let link = cpu.dar[12];
     cpu.dar[13] == link.wrapping_add(0x52) && bus.read_word(link + 0x18) == KLINE_PROTOCOL_KW2000
@@ -95,6 +116,11 @@ fn fast_init(cpu: &mut CpuCore, bus: &mut Tech2Bus) {
             None
         }
     };
+    announce(if reply.is_some() {
+        format!("Communicating with vehicle · {} (K-line)", module_name(target))
+    } else {
+        format!("No answer from {} · K-line", module_name(target))
+    });
     let detail = format!("fast init link={link:#010x} tx={frame:02X?} rx={reply:02X?}");
     eprintln!("KLINE {detail}");
     bus.trace_event("kline_fast_init", &detail);
@@ -201,6 +227,9 @@ pub fn before_instruction(cpu: &mut CpuCore, bus: &mut Tech2Bus) {
             None
         }
     };
+    if reply.is_some() {
+        announce(format!("Communicating with vehicle · {} (K-line)", module_name(frame[1])));
+    }
     let detail = format!("link={link:#010x} tx={frame:02X?} rx={reply:02X?}");
     eprintln!("KLINE {detail}");
     bus.trace_event("kline_exchange", &detail);
