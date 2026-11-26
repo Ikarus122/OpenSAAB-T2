@@ -132,6 +132,8 @@ fn hex(bytes: &[u8]) -> String {
 pub(crate) struct KlineState {
     header: Option<[u8; 3]>,
     active: bool,
+    /// Last unanswered fast init per module address.
+    silent: std::collections::HashMap<u8, std::time::Instant>,
 }
 
 impl KlineState {
@@ -139,7 +141,25 @@ impl KlineState {
     pub(crate) fn active(&self) -> bool {
         self.active
     }
+    /// New K-line protocol on the ELM: no header or session survives a bus switch.
+    pub(crate) fn reset_session(&mut self) {
+        self.header = None;
+        self.active = false;
+    }
+    /// A StartCommunication to a module that did not answer one within `RETRY_SILENT`.
+    /// The guest retries an absent module (the 9-5 ESP on pin 8) every second or two; each
+    /// attempt blocks the emulator for the bus switch and the init, enough to stop the
+    /// firmware answering keys. Such a retry gets the same outcome, no reply, at once.
+    pub(crate) fn recently_silent(&self, frame: &[u8]) -> Option<u8> {
+        let f = split(frame).ok()?;
+        (f.data == [0x81]
+            && self.silent.get(&f.target).is_some_and(|t| t.elapsed() < RETRY_SILENT))
+        .then_some(f.target)
+    }
 }
+
+/// How long an unanswered fast init is not repeated on the bus.
+const RETRY_SILENT: Duration = Duration::from_secs(20);
 
 /// ISO 14230 P3max (5 s) plus margin: a module drops its session after this silence.
 const SESSION_TIMEOUT: Duration = Duration::from_millis(5500);
@@ -209,7 +229,17 @@ pub(crate) fn exchange_on(
         state.active = false;
     }
     if f.data == [0x81] {
-        return start_communication(link, state, &f);
+        if let Some(target) = state.recently_silent(frame) {
+            link.record(serde_json::json!({"kline_init_not_repeated":{"target":target,"reason":"no answer within the last 20 s"}}))?;
+            return Ok(vec![]);
+        }
+        let frames = start_communication(link, state, &f)?;
+        if frames.is_empty() {
+            state.silent.insert(f.target, std::time::Instant::now());
+        } else {
+            state.silent.remove(&f.target);
+        }
+        return Ok(frames);
     }
     let lines = ask(link, &hex(f.data), Duration::from_secs(6))?;
     let frames = parse_reply(&lines, f.source, f.target, f.format & 0x40 != 0)?;
@@ -341,6 +371,30 @@ mod tests {
         let mut f = vec![0x80, 0x41, 0xF1, 0x01, 0x3E];
         f.push(checksum(&f));
         assert_eq!(split(&f).unwrap().data, &[0x3E]);
+    }
+
+    #[test]
+    fn silent_module_init_is_not_repeated() {
+        let frame = |target: u8, data: &[u8]| {
+            let mut f = vec![0x80 | data.len() as u8, target, 0xF1];
+            f.extend_from_slice(data);
+            f.push(checksum(&f));
+            f
+        };
+        let mut state = KlineState::default();
+        assert_eq!(state.recently_silent(&frame(0x28, &[0x81])), None);
+        state.silent.insert(0x28, std::time::Instant::now());
+        // Another init to the silent ESP is answered at once, without the bus.
+        assert_eq!(state.recently_silent(&frame(0x28, &[0x81])), Some(0x28));
+        // Other modules and other requests still go to the car.
+        assert_eq!(state.recently_silent(&frame(0x41, &[0x81])), None);
+        assert_eq!(state.recently_silent(&frame(0x28, &[0x1A, 0x90])), None);
+        // A bus switch keeps the memory of silent modules.
+        state.reset_session();
+        assert_eq!(state.recently_silent(&frame(0x28, &[0x81])), Some(0x28));
+        // After RETRY_SILENT the module is tried again.
+        state.silent.insert(0x28, std::time::Instant::now() - RETRY_SILENT - Duration::from_millis(1));
+        assert_eq!(state.recently_silent(&frame(0x28, &[0x81])), None);
     }
 
     #[test]
