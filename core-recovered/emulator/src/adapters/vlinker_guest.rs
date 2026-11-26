@@ -484,10 +484,18 @@ impl Bridge {
                         );
                     }
                     if let Ok((frame, reply)) = kline_requests.try_recv() {
+                        if !on_kline {
+                            if let Some(target) = kline_state.recently_silent(&frame) {
+                                // Same answer as the bus gave, without leaving CAN.
+                                link.record(serde_json::json!({"kline_init_not_repeated":{"target":target,"reason":"no answer within the last 20 s"}}))?;
+                                let _ = reply.send(Ok(vec![]));
+                                continue;
+                            }
+                        }
                         link.interrupt_monitor(&events, "k-line-request")?;
                         if !on_kline {
                             kline::enter(&mut link)?;
-                            kline_state = kline::KlineState::default();
+                            kline_state.reset_session();
                             on_kline = true;
                         }
                         let result = kline::exchange_on(&mut link, &mut kline_state, &frame);
