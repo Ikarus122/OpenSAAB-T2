@@ -187,8 +187,8 @@ impl NativeLink {
     /// vLinker MC+ preview: HS-CAN and single-wire data frames, serialized; no single-wire wake.
     /// Also returns K-line access through the same adapter (the Tech 2 identifies the car
     /// over K-line before it starts CANdi).
-    pub fn attach_vlinker(&mut self, token: &str, directory: &Path) -> Result<tech2_emu::adapters::vlinker_guest::KlineSession, String> {
-        let bridge = tech2_emu::adapters::vlinker_guest::Bridge::start(token, directory)?;
+    pub fn attach_vlinker(&mut self, token: &str, directory: &Path, workshop: bool) -> Result<tech2_emu::adapters::vlinker_guest::KlineSession, String> {
+        let bridge = tech2_emu::adapters::vlinker_guest::Bridge::start(token, directory, workshop)?;
         let kline = bridge.kline_session();
         for controller in [0,2] { self.machine.enable_can_transport(controller)?; }
         self.bridge = Some(Box::new(tech2_emu::can_adapter::TranslationBackend::new(Box::new(bridge))));
