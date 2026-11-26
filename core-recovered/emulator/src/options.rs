@@ -62,6 +62,8 @@ pub struct Options {
     pub candi_obdlink_token: Option<String>,
     pub candi_vlinker_token: Option<String>,
     pub kline_vlinker_token: Option<String>,
+    /// Workshop mode for the vLinker K-line: DTC clearing and actuator tests also pass.
+    pub kline_vlinker_workshop: bool,
     pub output: PathBuf,
     pub max_insns: u64,
     pub warmup_insns: u64,
@@ -152,7 +154,7 @@ impl Options {
             opsys: None,
             config: None,
             config_check: false, save_config: None, config_edits: Default::default(),
-            capture_directory: None, capture_inserted: false, capture_allow_empty: false, data_display: false, candi_obdlink_token: None, candi_vlinker_token: None, kline_vlinker_token: None,
+            capture_directory: None, capture_inserted: false, capture_allow_empty: false, data_display: false, candi_obdlink_token: None, candi_vlinker_token: None, kline_vlinker_token: None, kline_vlinker_workshop: false,
             output: PathBuf::from("."),
             max_insns: crate::bus::MAX_INSNS_DEFAULT,
             warmup_insns: 80_000_000,
@@ -189,6 +191,7 @@ impl Options {
                     "--candi-native-link" => { out.candi_native_link = true; out.candi = true; continue; }
                     "--candi-j2534-local" => { local_j2534 = true; continue; }
                     "--candi-nano-clear-dtc" => { out.candi_nano_clear_dtc = true; continue; }
+                    "--kline-vlinker-workshop" => { out.kline_vlinker_workshop = true; continue; }
                     "--candi-chipsoft-audible" => {out.candi_chipsoft_audible=true;continue;}
                     "--candi-chipsoft-seeds" => {out.candi_chipsoft_seeds=true;continue;}
                     "--candi-chipsoft-symbol-only" => {out.candi_chipsoft_symbol_only=true;continue;}
@@ -262,6 +265,9 @@ impl Options {
             if token.len()!=32 || !token.bytes().all(|b|b.is_ascii_hexdigit()) || !out.interactive_headless || !out.candi_native_link || !out.research || out.target!=HarnessTarget::NativeManual || out.candi_on_demand || out.candi_obdlink_token.is_some() || out.candi_chipsoft_port.is_some() || out.candi_chipsoft_usb_token.is_some() || out.candi_nano_usb_token.is_some() || out.candi_nano_ssh.is_some() || out.replay.is_some() {
                 return Err("vLinker requires an exclusive native-manual interactive read session and a valid app token".into());
             }
+        }
+        if out.kline_vlinker_workshop && out.kline_vlinker_token.is_none() && out.candi_vlinker_token.is_none() {
+            return Err("--kline-vlinker-workshop requires a vLinker session (--kline-vlinker-token or --candi-vlinker-token)".into());
         }
         if let Some(token) = &out.kline_vlinker_token {
             if token.len()!=32 || !token.bytes().all(|b|b.is_ascii_hexdigit()) || !out.interactive_headless || !out.research || out.candi_vlinker_token.is_some() || out.candi_obdlink_token.is_some() || out.replay.is_some() {
@@ -502,6 +508,7 @@ Usage: tech2-emu [OPTIONS] [CARD_IMAGE]
   --candi-j2534-adapter nano|chipsoft-pro|mdi Installed Windows driver profile; default nano
   --candi-nano-usb-token TOKEN Android app loopback transport for native live harness
   --candi-nano-clear-dtc   Explicitly permit original firmware DTC clearing in USB dtc-link-1367 sessions
+  --kline-vlinker-workshop  vLinker K-line: also permit DTC clearing (14) and actuator tests (30-33), each after a battery check; never programming
   --candi-nano-control PATH SSH multiplex control socket for native bridge
   --headless, -h           Run without a window; verify guest splash
   --candi-on-demand       Experimental: initialize native CANdi at first guest dependency

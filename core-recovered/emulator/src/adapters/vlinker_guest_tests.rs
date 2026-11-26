@@ -241,7 +241,7 @@ fn run(backend: &mut dyn Backend, done: impl Fn(&[Event]) -> bool) -> (Vec<Event
 fn hs_can_request_delivers_fragmented_t7_reply_before_completion() {
     let (peer, link) = Peer::open(Mode::Success);
     let mut backend =
-        crate::can_adapter::TranslationBackend::new(Box::new(Bridge::from_link(link)));
+        crate::can_adapter::TranslationBackend::new(Box::new(Bridge::from_link(link, false)));
     backend.transmit(0, tx(0, 42)).unwrap();
     let (events, error) = run(&mut backend, |e| {
         e.iter().any(|e| matches!(e, Event::Completed { .. }))
@@ -302,7 +302,7 @@ fn sw_read(ticket: u64) -> CanTransmission {
 fn single_wire_read_then_back_to_hs_can() {
     let (peer, link) = Peer::open(Mode::Success);
     let mut backend =
-        crate::can_adapter::TranslationBackend::new(Box::new(Bridge::from_link(link)));
+        crate::can_adapter::TranslationBackend::new(Box::new(Bridge::from_link(link, false)));
     backend.transmit(2, sw_read(41)).unwrap();
     let (mut events, error) = run(&mut backend, |e| {
         e.iter().any(|e| matches!(e, Event::Completed { .. }))
@@ -369,7 +369,7 @@ fn single_wire_read_selects_33k_then_returns_to_hs_can_filter() {
 #[test]
 fn single_wire_wake_is_rejected_before_any_write() {
     let (peer, link) = Peer::open(Mode::Success);
-    let mut backend = Bridge::from_link(link);
+    let mut backend = Bridge::from_link(link, false);
     let mut wake = tx(2, 40);
     wake.frame.id = 0x100;
     wake.frame.dlc = 0;
@@ -393,7 +393,7 @@ fn single_wire_wake_is_rejected_before_any_write() {
 fn failure_case(mode: Mode, expected: &str) {
     let (peer, link) = Peer::open(mode);
     let mut backend =
-        crate::can_adapter::TranslationBackend::new(Box::new(Bridge::from_link(link)));
+        crate::can_adapter::TranslationBackend::new(Box::new(Bridge::from_link(link, false)));
     backend.transmit(0, tx(0, 42)).unwrap();
     backend.transmit(0, tx(0, 43)).unwrap();
     let (events, error) = run(&mut backend, |_| false);
@@ -440,7 +440,7 @@ fn missing_prompt_closes_native_without_interrupt_or_replay() {
 
 fn setup_rejection(mode: Mode, expected: &str) {
     let (peer, link) = Peer::open(mode);
-    let mut backend = Bridge::from_link(link);
+    let mut backend = Bridge::from_link(link, false);
     let (_, error) = run(&mut backend, |_| false);
     assert!(error.as_deref().unwrap().contains(expected), "{error:?}");
     backend.close();

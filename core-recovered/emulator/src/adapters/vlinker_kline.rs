@@ -8,8 +8,13 @@
 //! `ATSH8041F1` gives `BUS INIT: ...OK`, `3E` -> `7E`, `1A90` -> VIN.
 //!
 //! Scope limits, stated rather than hidden:
-//! - Read-only: identification, data/DTC reads, tester present and start/stop
+//! - Read-only by default: identification, data/DTC reads, tester present and start/stop
 //!   communication pass; anything else is refused without being sent.
+//! - Workshop mode (`--kline-vlinker-workshop`, never the default) also passes DTC
+//!   clearing (`14`) and actuator tests (`30` I/O control, `31`-`33` routines by local
+//!   identifier), each only after a fresh battery reading within 11.5-15.5 V. Security
+//!   access (`27`), writes (`2E`/`3B`), downloads/programming (`34`-`37`), resets (`11`)
+//!   and non-default sessions (`10` other than `81`) stay refused in every mode.
 //! - StartCommunication (`81`) is not sent as data: the ELM performs the fast init itself
 //!   (`ATFI`) and swallows the module's `C1` reply, and the DICE ignores a second `81`
 //!   inside its session. The reply frame is rebuilt from the module's key bytes as the
@@ -75,6 +80,15 @@ pub(crate) fn read_only(data: &[u8]) -> bool {
     }
 }
 
+/// Services the workshop mode adds to [`read_only`]: DTC clearing and actuator tests.
+/// Nothing here reprograms a module: downloads, writes and security access are absent.
+pub(crate) fn workshop(data: &[u8]) -> bool {
+    matches!(data, [0x14, ..] | [0x30, _, ..] | [0x31, _, ..] | [0x32, _, ..] | [0x33, _, ..])
+}
+
+/// Battery voltage a workshop request needs (same bounds as the session's start gate).
+const WORKSHOP_VOLTS: std::ops::RangeInclusive<f64> = 11.5..=15.5;
+
 /// Converts ELM output lines into complete raw frames (checksum included) sent by `ecu`
 /// to `tester`. Status lines give no frame.
 pub(crate) fn parse_reply(
@@ -132,11 +146,16 @@ fn hex(bytes: &[u8]) -> String {
 pub(crate) struct KlineState {
     header: Option<[u8; 3]>,
     active: bool,
+    /// Workshop mode: DTC clearing and actuator tests also pass (see [`workshop`]).
+    pub(crate) workshop: bool,
     /// Last unanswered fast init per module address.
     silent: std::collections::HashMap<u8, std::time::Instant>,
 }
 
 impl KlineState {
+    pub(crate) fn with_workshop(workshop: bool) -> Self {
+        Self { workshop, ..Default::default() }
+    }
     /// The ELM holds a session (and keeps it alive) with the current target.
     pub(crate) fn active(&self) -> bool {
         self.active
@@ -219,8 +238,18 @@ pub(crate) fn exchange_on(
     let f = split(frame)?;
     link.record(serde_json::json!({"guest_kline_tx":hex(frame)}))?;
     if !read_only(f.data) {
-        link.record(serde_json::json!({"kline_refused_not_read_only":hex(f.data)}))?;
-        return Ok(vec![]);
+        if !(state.workshop && workshop(f.data)) {
+            let reason = if state.workshop { "outside workshop mode" } else { "read-only session" };
+            link.record(serde_json::json!({"kline_refused":{"data":hex(f.data),"target":f.target,"reason":reason}}))?;
+            return Ok(vec![]);
+        }
+        // A workshop request changes the module: check the battery right before it.
+        let volts = link.battery_voltage()?;
+        if !volts.is_some_and(|v| WORKSHOP_VOLTS.contains(&v)) {
+            link.record(serde_json::json!({"kline_refused":{"data":hex(f.data),"target":f.target,"reason":"battery voltage unavailable or outside 11.5-15.5 V","voltage":volts}}))?;
+            return Ok(vec![]);
+        }
+        link.record(serde_json::json!({"kline_workshop_request":{"data":hex(f.data),"target":f.target,"voltage":volts}}))?;
     }
     let header = [f.format & 0xC0, f.target, f.source];
     if state.header != Some(header) {
@@ -302,7 +331,7 @@ pub struct KlineSession {
 }
 
 impl KlineSession {
-    pub fn start(token: &str, directory: &Path) -> Result<Self, String> {
+    pub fn start(token: &str, directory: &Path, workshop: bool) -> Result<Self, String> {
         if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Invalid vLinker owner token".into());
         }
@@ -312,8 +341,9 @@ impl KlineSession {
             link.exact(cmd, "OK")?;
         }
         link.configured = true;
-        link.record(serde_json::json!({"kline_setup_complete":true,"protocol":"ISO 14230 fast init (ATSP5)","pin":7,"policy":"read-only"}))?;
-        Ok(Self { owner: Owner::Own { link, state: KlineState::default() } })
+        let policy = if workshop { "workshop (read, DTC clear, actuator tests)" } else { "read-only" };
+        link.record(serde_json::json!({"kline_setup_complete":true,"protocol":"ISO 14230 fast init (ATSP5)","pin":7,"policy":policy}))?;
+        Ok(Self { owner: Owner::Own { link, state: KlineState::with_workshop(workshop) } })
     }
 
     pub(crate) fn shared(worker: std::sync::mpsc::SyncSender<KlineRequest>) -> Self {
@@ -395,6 +425,20 @@ mod tests {
         // After RETRY_SILENT the module is tried again.
         state.silent.insert(0x28, std::time::Instant::now() - RETRY_SILENT - Duration::from_millis(1));
         assert_eq!(state.recently_silent(&frame(0x28, &[0x81])), None);
+    }
+
+    #[test]
+    fn workshop_policy_adds_clear_and_actuator_tests_only() {
+        for data in [&[0x14, 0xFF, 0x00][..], &[0x30, 0x10, 0x07, 0x01], &[0x31, 0x01], &[0x32, 0x01], &[0x33, 0x01]] {
+            assert!(!read_only(data) && workshop(data), "{data:02X?}");
+        }
+        // Reprogramming, security and session changes stay out in every mode.
+        for data in [
+            &[0x27, 0x01][..], &[0x2E, 0x90, 0x00], &[0x3B, 0x90, 0x00], &[0x34, 0x00], &[0x35, 0x00],
+            &[0x36, 0x01], &[0x37], &[0x10, 0x85], &[0x10, 0x86], &[0x11, 0x01], &[0x30], &[0x31],
+        ] {
+            assert!(!read_only(data) && !workshop(data), "{data:02X?}");
+        }
     }
 
     #[test]

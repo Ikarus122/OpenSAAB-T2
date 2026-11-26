@@ -295,21 +295,24 @@ impl Link {
             ));
         }
         self.firmware = version[0].trim().to_owned();
-        let volts = self.reply("ATRV")?;
-        let voltage = if volts.len() == 1 {
-            volts[0]
-                .trim()
-                .strip_suffix('V')
-                .and_then(|s| s.trim().parse::<f64>().ok())
-        } else {
-            None
-        };
-        if !voltage.is_some_and(|v| v.is_finite() && (11.5..=15.5).contains(&v)) {
+        let voltage = self.battery_voltage()?;
+        if !voltage.is_some_and(|v| (11.5..=15.5).contains(&v)) {
             return Err(format!(
-                "Bench adapter voltage unavailable or outside 11.5–15.5 V: {volts:?}"
+                "Bench adapter voltage unavailable or outside 11.5–15.5 V: {voltage:?}"
             ));
         }
         self.record(serde_json::json!({"adapter_firmware":self.firmware,"adapter_voltage":voltage,"source":"ATRV"}))
+    }
+    /// Battery voltage read by the adapter (`ATRV`); no frame goes to the car.
+    pub(crate) fn battery_voltage(&mut self) -> Result<Option<f64>, String> {
+        let volts = self.reply("ATRV")?;
+        let voltage = match volts.as_slice() {
+            [line] => line.trim().strip_suffix('V').and_then(|s| s.trim().parse::<f64>().ok()),
+            _ => None,
+        }
+        .filter(|v| v.is_finite());
+        self.record(serde_json::json!({"atrv":volts,"voltage":voltage}))?;
+        Ok(voltage)
     }
     fn select_bus(&mut self, controller: usize) -> Result<(), String> {
         if controller == self.controller {
@@ -457,13 +460,13 @@ pub struct Bridge {
     confirmations: u64,
 }
 impl Bridge {
-    pub fn start(token: &str, directory: &Path) -> Result<Self, String> {
+    pub fn start(token: &str, directory: &Path, workshop: bool) -> Result<Self, String> {
         if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Invalid vLinker owner token".into());
         }
-        Ok(Self::from_link(Link::open(token, directory)?))
+        Ok(Self::from_link(Link::open(token, directory)?, workshop))
     }
-    fn from_link(mut link: Link) -> Self {
+    fn from_link(mut link: Link, workshop: bool) -> Self {
         let (input, requests) = mpsc::sync_channel::<(usize, CanTransmission)>(32);
         let (events, output) = mpsc::sync_channel(4096);
         let (error, errors) = mpsc::channel();
@@ -476,7 +479,7 @@ impl Bridge {
                 // The Tech 2 identifies the car over K-line (DICE, pin 7) and reaches the
                 // bus modules through CANdi: one adapter, switched between the two.
                 let mut on_kline = false;
-                let mut kline_state = kline::KlineState::default();
+                let mut kline_state = kline::KlineState::with_workshop(workshop);
                 while !cancelled.load(Ordering::Relaxed) {
                     if link.started.elapsed() > Duration::from_secs(1800) {
                         return Err(
