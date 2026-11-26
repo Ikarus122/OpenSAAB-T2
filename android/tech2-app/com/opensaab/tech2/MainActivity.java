@@ -39,6 +39,8 @@ public final class MainActivity extends Activity {
     private volatile com.opensaab.usb.MxNativeBridge mxBridge;
     private volatile com.opensaab.usb.VlinkerNativeBridge vlinkerBridge;
     private boolean liveVlinker;
+    /** vLinker workshop mode: K-line DTC clearing and actuator tests also pass (never the default). */
+    private boolean vlinkerWorkshop;
     private long sessionStarted,beatStamp,beatObserved;
     private final com.opensaab.usb.AndroidMcp.Owner mcpOwner=new com.opensaab.usb.AndroidMcp.Owner(){
         public org.json.JSONObject state()throws Exception{return mcpState();}
@@ -47,7 +49,7 @@ public final class MainActivity extends Activity {
         public void stop(){stopSession("Stopped by AI control");}
     };
     private org.json.JSONObject mcpState()throws Exception {
-        org.json.JSONObject j=new org.json.JSONObject().put("session",running&&session!=null?session.getName():"").put("session_running",running).put("emulator_alive",process!=null&&process.isAlive()).put("busy",(simulatorConnection!=null&&simulatorConnection.busy)||(hscanProbe!=null&&hscanProbe.busy)||com.opensaab.usb.FirmwareGate.busy()||com.opensaab.usb.SecurityAccessView.workflowBusy()).put("mode",mxDevice==null?"offline":liveVlinker?"vlinker_read":"mxp_read").put("input_idle",keyPump!=null&&keyPump.idle()).put("session_age_ms",running?android.os.SystemClock.elapsedRealtime()-sessionStarted:0);
+        org.json.JSONObject j=new org.json.JSONObject().put("session",running&&session!=null?session.getName():"").put("session_running",running).put("emulator_alive",process!=null&&process.isAlive()).put("busy",(simulatorConnection!=null&&simulatorConnection.busy)||(hscanProbe!=null&&hscanProbe.busy)||com.opensaab.usb.FirmwareGate.busy()||com.opensaab.usb.SecurityAccessView.workflowBusy()).put("mode",mxDevice==null?"offline":liveVlinker?(vlinkerWorkshop?"vlinker_workshop":"vlinker_read"):"mxp_read").put("input_idle",keyPump!=null&&keyPump.idle()).put("session_age_ms",running?android.os.SystemClock.elapsedRealtime()-sessionStarted:0);
         if(running&&session!=null){
             File beat=new File(session,"emulator-heartbeat");if(beat.lastModified()!=beatStamp){beatStamp=beat.lastModified();beatObserved=android.os.SystemClock.elapsedRealtime();}
             j.put("emulator_heartbeat_age_ms",beatStamp==0?org.json.JSONObject.NULL:android.os.SystemClock.elapsedRealtime()-beatObserved);
@@ -56,9 +58,12 @@ public final class MainActivity extends Activity {
         }
         return j;
     }
-    private void startMx(){if(!idleTool())return;selectVlinker((device,compatibility)->{try{if(device.getName()==null||!device.getName().startsWith("OBDLink MX")){status.setText("Select the OBDLink MX+ for original firmware diagnostics");return;}mxDevice=device;mxCompatibility=compatibility;liveVlinker=false;startSession();}catch(SecurityException denied){status.setText("Allow Nearby devices before connecting MX+");}});}
+    private void startMx(){if(!idleTool())return;selectVlinker((device,compatibility)->{try{if(device.getName()==null||!device.getName().startsWith("OBDLink MX")){status.setText("Select the OBDLink MX+ for original firmware diagnostics");return;}mxDevice=device;mxCompatibility=compatibility;liveVlinker=false;vlinkerWorkshop=false;startSession();}catch(SecurityException denied){status.setText("Allow Nearby devices before connecting MX+");}});}
     /** vLinker MC+ original-firmware read session: HS-CAN (P-bus) only, e.g. Trionic 7 on a 9-5 MY2006+. */
-    private void startVlinkerFirmware(){if(!idleTool())return;selectVlinker((device,compatibility)->{try{if(!com.opensaab.usb.VlinkerNativeBridge.supported(device)){status.setText("Select the vLinker MC+ (vLinker MC-Android) for this session");return;}mxDevice=device;mxCompatibility=compatibility;liveVlinker=true;startSession();}catch(SecurityException denied){status.setText("Allow Nearby devices before connecting vLinker");}});}
+    private void startVlinkerFirmware(){startVlinkerFirmware(false);}
+    /** Workshop session: explicit confirmation, then the same vLinker session with DTC clearing and actuator tests allowed on K-line. */
+    private void startVlinkerWorkshop(){if(!idleTool())return;new android.app.AlertDialog.Builder(this).setTitle("vLinker workshop session").setMessage("This session lets the Tech 2 clear trouble codes and run actuator tests on K-line modules. It can change the car's state. "+"Engine off, ignition on, battery charger connected, car parked. Each request first checks the battery (11.5 to 15.5 V). "+"Programming, security access and module writes stay blocked.").setNegativeButton("Cancel",null).setPositiveButton("Start workshop session",(d,w)->startVlinkerFirmware(true)).show();}
+    private void startVlinkerFirmware(boolean workshop){if(!idleTool())return;selectVlinker((device,compatibility)->{try{if(!com.opensaab.usb.VlinkerNativeBridge.supported(device)){status.setText("Select the vLinker MC+ (vLinker MC-Android) for this session");return;}mxDevice=device;mxCompatibility=compatibility;liveVlinker=true;vlinkerWorkshop=workshop;startSession();}catch(SecurityException denied){status.setText("Allow Nearby devices before connecting vLinker");}});}
 
     private TextView status, console;
     private TextView vehicleSummary,connectionDate,authStatus,authDate;
@@ -259,6 +264,7 @@ public final class MainActivity extends Activity {
         menu.add("AI control (MCP)",()->com.opensaab.usb.AndroidMcp.show(this));
         menu.add("MX+ firmware session",this::startMx);
         menu.add("vLinker MC+ firmware session (HS-CAN + SW-CAN, no wake)",this::startVlinkerFirmware);
+        menu.add("vLinker MC+ workshop session (clear codes, actuator tests)",this::startVlinkerWorkshop);
         menu.add("Run without an adapter",()->{if(idleTool()){mxDevice=null;startSession();}});
         menu.add("Firmware selection",()->{if(idleTool())startActivity(new android.content.Intent(this,com.opensaab.usb.FirmwareActivity.class));})
             .add("Preferences",controls::showPreferences)
@@ -410,7 +416,7 @@ public final class MainActivity extends Activity {
         if(com.opensaab.usb.DemandStartup.enabled(this)){startup=new com.opensaab.usb.StartupMeasurement(this,autoStarted?android.os.SystemClock.elapsedRealtime():launchOrigin);autoStarted=true;}
         offlineBackgroundStop=null;running=true; stopping.set(false); logs.setLength(0);consoleDirty=true;
         start.setEnabled(false); lcd.frame=null; lcd.invalidate();
-        status.setText(mxDevice==null?"Emulation mode • Offline • No vehicle connection":liveVlinker?"vLinker read session • Starting original firmware":"MX+ read session • Starting original firmware");
+        status.setText(mxDevice==null?"Emulation mode • Offline • No vehicle connection":liveVlinker?(vlinkerWorkshop?"vLinker WORKSHOP session • Starting original firmware":"vLinker read session • Starting original firmware"):"MX+ read session • Starting original firmware");
         new Thread(()->runSession(firmware),"tech2-session").start();
     }
     private volatile Boolean offlineBackgroundStop;
@@ -447,7 +453,7 @@ public final class MainActivity extends Activity {
                 // vLinker: one adapter for both paths of a 2006 9-5 Tech 2 session, K-line on pin 7
                 // (DICE identification) and HS-CAN on pins 6/14 (CANdi, engine); the emulator
                 // switches it per request.
-                if(liveVlinker){vlinkerBridge=new com.opensaab.usb.VlinkerNativeBridge(this,mxDevice,mxCompatibility);args.add(args.size()-1,"--candi-vlinker-token");args.add(args.size()-1,vlinkerBridge.token());}
+                if(liveVlinker){vlinkerBridge=new com.opensaab.usb.VlinkerNativeBridge(this,mxDevice,mxCompatibility);args.add(args.size()-1,"--candi-vlinker-token");args.add(args.size()-1,vlinkerBridge.token());if(vlinkerWorkshop)args.add(args.size()-1,"--kline-vlinker-workshop");}
                 else{mxBridge=new com.opensaab.usb.MxNativeBridge(this,mxDevice,mxCompatibility);args.add(args.size()-1,"--candi-obdlink-token");args.add(args.size()-1,mxBridge.token());}
                 args.add(args.size()-1,"--harness-target");args.add(args.size()-1,"native-manual");
             }
@@ -519,7 +525,7 @@ public final class MainActivity extends Activity {
                 // Avoid thousands of pending UI callbacks from boot diagnostics.
                 if(text.startsWith("LCD:") || text.startsWith("KEYPAD:") || text.startsWith("SESSION:") || text.contains("ERROR") || text.contains("CRASH") || text.contains("| CANDI]")) {
                     // Adapter sessions keep their own label: LCD output is not "offline".
-                    ui.post(()->{append(text);if(text.startsWith("LCD:") && process==child && running && !stopping.get())status.setText(mxDevice==null?"Emulation mode • Offline • No vehicle connection":liveVlinker?"vLinker read session • original firmware running":"MX+ read session • original firmware running");});
+                    ui.post(()->{append(text);if(text.startsWith("LCD:") && process==child && running && !stopping.get())status.setText(mxDevice==null?"Emulation mode • Offline • No vehicle connection":liveVlinker?(vlinkerWorkshop?"vLinker WORKSHOP session • original firmware running":"vLinker read session • original firmware running"):"MX+ read session • original firmware running");});
                 }
             }
         } catch(IOException e) { ui.post(()->append("Console closed: "+e.getMessage())); }
